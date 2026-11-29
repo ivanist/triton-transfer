@@ -1,0 +1,63 @@
+name: Transfer pinned Triton base
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: triton-base-transfer
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install verified crane
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 --connect-timeout 15 \
+            --max-time 120 --output crane.tar.gz \
+            https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          printf '%s\n' '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz' | sha256sum --check
+          tar -xzf crane.tar.gz crane
+          ./crane version
+
+      - name: Copy official amd64 image and verify identity
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/ghcr-config"
+          mkdir -p "$DOCKER_CONFIG"
+          trap 'rm -f "$DOCKER_CONFIG/config.json"' EXIT
+          CRANE="$RUNNER_TEMP/crane"
+          SOURCE=nvcr.io/nvidia/tritonserver@sha256:1bde45b946f50f3e23a562cc5401d5ae7af8cb4a2daf037a55548241fadbd6f0
+          DEST=ghcr.io/ivanist/triton-base:24.10-py3-amd64
+          EXPECTED=sha256:1bde45b946f50f3e23a562cc5401d5ae7af8cb4a2daf037a55548241fadbd6f0
+          printf '%s' "$GHCR_TOKEN" | "$CRANE" auth login ghcr.io \
+            --username "$GHCR_ACTOR" --password-stdin
+          unset GHCR_TOKEN
+          "$CRANE" copy --platform linux/amd64 --jobs 4 "$SOURCE" "$DEST"
+          ACTUAL=$("$CRANE" digest "$DEST")
+          test "$ACTUAL" = "$EXPECTED"
+          "$CRANE" manifest "$DEST" > "$RUNNER_TEMP/manifest.json"
+          "$CRANE" config "$DEST" > "$RUNNER_TEMP/config.json"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP'])
+          assert hashlib.sha256((root / 'manifest.json').read_bytes()).hexdigest() == '1bde45b946f50f3e23a562cc5401d5ae7af8cb4a2daf037a55548241fadbd6f0'
+          config = json.loads((root / 'config.json').read_text())
+          assert (config['os'], config['architecture']) == ('linux', 'amd64')
+          print('Verified exact upstream manifest and linux/amd64 platform')
+          PY
+          printf 'Transferred `%s`\n\nVerified upstream digest: `%s`.\n\nGPU execution was not tested.\n' \
+            "$DEST" "$ACTUAL" >> "$GITHUB_STEP_SUMMARY"
